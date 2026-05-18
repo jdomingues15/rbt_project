@@ -7,7 +7,7 @@ visible in logs, API responses, and Prometheus labels.
 
 from fastapi import FastAPI, Request
 from fastapi.responses import Response
-from prometheus_client import Counter, Gauge, Summary, generate_latest
+from prometheus_client import Counter, Gauge, Histogram, Summary, generate_latest
 from contextlib import asynccontextmanager
 import redis, time, os, hashlib, joblib, numpy as np
 from pathlib import Path
@@ -58,6 +58,14 @@ async def lifespan(app: FastAPI):
     FALSE_POSITIVES.labels(identifier="system_startup").inc(0)
     # Observe 0 so ml_prediction_seconds_sum/count series exist from startup
     ML_PREDICTION_TIME.observe(0)
+    ACTIVE_USERS.set(0)
+    THREAT_LEVEL.set(0)
+    # Pre-initialize so Grafana panels show 0 not "No data" before first request
+    BYPASS_ATTEMPTS.labels(result="allowed").inc(0)
+    BYPASS_ATTEMPTS.labels(result="denied").inc(0)
+    REQUESTS_BY_STATUS.labels(status_code="200", endpoint="/api/data").inc(0)
+    REQUESTS_BY_STATUS.labels(status_code="403", endpoint="/api/data").inc(0)
+    REQUESTS_BY_STATUS.labels(status_code="401", endpoint="/login").inc(0)
     LOGIN_FAILURES.labels(method="password", reason="none").inc(0)
     # Pre-initialize risk_code counter with known codes so series exist at startup
     for code in ["RBT-MLX-001", "RBT-AUT-001", "RBT-BHV-001",
@@ -79,6 +87,28 @@ ML_BLOCKED        = Counter("ml_blocked_total",             "Requests blocked by
 
 ML_PREDICTION_TIME = Summary("ml_prediction_seconds",
                              "Time spent running model.predict() per request")
+
+ACTIVE_USERS  = Gauge("active_users_total",
+                      "Distinct user fingerprints seen in Redis right now")
+THREAT_LEVEL  = Gauge("system_threat_level",
+                      "Overall threat level: 0=low 1=medium 2=high")
+
+REQUEST_LATENCY    = Histogram(
+    "http_request_duration_seconds",
+    "Request latency in seconds",
+    ["endpoint"],
+    buckets=[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0]
+)
+REQUESTS_BY_STATUS = Counter(
+    "http_responses_total",
+    "Responses grouped by HTTP status code",
+    ["status_code", "endpoint"]
+)
+BYPASS_ATTEMPTS    = Counter(
+    "bypass_attempts_total",
+    "X-Legitimate-User header bypass attempts",
+    ["result"]   # allowed / denied
+)
 
 # NEW: counter that tracks every risk code emission
 RISK_CODE_EVENTS  = Counter("rbt_risk_events_total",
@@ -162,6 +192,28 @@ def analyze_behavioral_ai(request: Request) -> tuple[float, list[RiskEvent]]:
     return points, events  # caller builds specific events with identifier
 
 # ── Middleware ────────────────────────────────────────────────────────────────
+def _update_active_users_and_threat() -> None:
+    """Refresh active-user count and threat level from Redis keys.
+    Called at the end of every request that passes through the middleware.
+    """
+    try:
+        # Count distinct risk: keys — each represents one active user session
+        keys   = r.keys("risk:*")
+        active = len([k for k in keys if k != "risk:system_startup"])
+        ACTIVE_USERS.set(active)
+
+        # Threat level: based on how many sessions have failed-login keys
+        blocked_keys = len(r.keys("fails:*"))
+        if blocked_keys > 10:
+            THREAT_LEVEL.set(2)   # HIGH
+        elif blocked_keys > 3:
+            THREAT_LEVEL.set(1)   # MEDIUM
+        else:
+            THREAT_LEVEL.set(0)   # LOW
+    except redis.exceptions.ConnectionError:
+        pass  # Redis unavailable — keep last known values
+
+
 @app.middleware("http")
 async def security_middleware(request: Request, call_next):
 
@@ -170,6 +222,7 @@ async def security_middleware(request: Request, call_next):
         return await call_next(request)
 
     REQUESTS.labels(method=request.method, endpoint=request.url.path).inc()
+    _t0 = time.perf_counter()
 
     identifier = get_identifier(request)
 
@@ -209,6 +262,10 @@ async def security_middleware(request: Request, call_next):
                     reason=f"{ev.code}:ml_bot_detected",
                     identifier=identifier,
                 ).inc()
+                elapsed = time.perf_counter() - _t0
+                REQUEST_LATENCY.labels(endpoint=request.url.path).observe(elapsed)
+                REQUESTS_BY_STATUS.labels(status_code="403",
+                                          endpoint=request.url.path).inc()
                 return block_response(ev)
 
         except Exception as e:
@@ -235,16 +292,35 @@ async def security_middleware(request: Request, call_next):
             ev = event_false_positive(identifier, final_score)
             emit(ev)
             FALSE_POSITIVES.labels(identifier=identifier).inc()
-            return await call_next(request)
+            BYPASS_ATTEMPTS.labels(result="allowed").inc()
+            response = await call_next(request)
+            elapsed = time.perf_counter() - _t0
+            REQUEST_LATENCY.labels(endpoint=request.url.path).observe(elapsed)
+            REQUESTS_BY_STATUS.labels(
+                status_code=str(response.status_code),
+                endpoint=request.url.path).inc()
+            return response
 
         ev = event_score_exceeded(identifier, final_score)
         BLOCKED.labels(
             reason=f"{ev.code}:risk_score_exceeded",
             identifier=identifier,
         ).inc()
+        BYPASS_ATTEMPTS.labels(result="denied").inc()
+        elapsed = time.perf_counter() - _t0
+        REQUEST_LATENCY.labels(endpoint=request.url.path).observe(elapsed)
+        REQUESTS_BY_STATUS.labels(status_code="403",
+                                  endpoint=request.url.path).inc()
         return block_response(ev)
 
-    return await call_next(request)
+    _update_active_users_and_threat()
+    response = await call_next(request)
+    elapsed = time.perf_counter() - _t0
+    REQUEST_LATENCY.labels(endpoint=request.url.path).observe(elapsed)
+    REQUESTS_BY_STATUS.labels(
+        status_code=str(response.status_code),
+        endpoint=request.url.path).inc()
+    return response
 
 
 # ── Routes ────────────────────────────────────────────────────────────────────
