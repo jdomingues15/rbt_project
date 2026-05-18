@@ -1,142 +1,171 @@
+"""
+main.py — RBT Security Layer  (with Risk Codes)
+================================================
+Every security event now emits a structured RBT-XXX-NNN risk code
+visible in logs, API responses, and Prometheus labels.
+"""
+
 from fastapi import FastAPI, Request
 from fastapi.responses import Response
-from prometheus_client import Counter, Gauge, generate_latest
+from prometheus_client import Counter, Gauge, Summary, generate_latest
 from contextlib import asynccontextmanager
 import redis, time, os, hashlib, joblib, numpy as np
-from collections import deque
 from pathlib import Path
 
-# ─────────────────────────────────────────────
-# REDIS CONNECTION
-# ─────────────────────────────────────────────
-r = redis.Redis(
-    host=os.getenv("REDIS_HOST", "localhost"),
-    port=6379,
-    decode_responses=True
+# ── Risk code system ──────────────────────────────────────────────────────────
+from risk_codes import (
+    RiskCode, RiskEvent, Severity,
+    event_ml_blocked, event_score_exceeded, event_login_failure,
+    event_headless_ua, event_missing_lang, event_false_positive,
+    event_redis_error,
 )
 
-# ─────────────────────────────────────────────
-# ML MODEL — load at startup if exists
-# ─────────────────────────────────────────────
+# ── Redis connection with retry ───────────────────────────────────────────────
+def _connect_redis(retries: int = 10, delay: float = 2.0):
+    host = os.getenv("REDIS_HOST", "localhost")
+    for attempt in range(1, retries + 1):
+        client = redis.Redis(host=host, port=6379, decode_responses=True)
+        try:
+            client.ping()
+            print(f"[Redis] Connected on attempt {attempt}")
+            return client
+        except redis.exceptions.ConnectionError as e:
+            print(f"[Redis] Attempt {attempt}/{retries} failed: {e}")
+            if attempt < retries:
+                time.sleep(delay)
+    raise RuntimeError(f"[Redis] Could not connect after {retries} attempts")
+
+r = _connect_redis()
+
+# ── ML Model ──────────────────────────────────────────────────────────────────
 MODEL_PATH = Path("ml/bot_detector.pkl")
-bot_model = None
+bot_model  = None
 
 def load_model():
     global bot_model
     if MODEL_PATH.exists():
         bot_model = joblib.load(MODEL_PATH)
-        print("✅ ML model loaded from", MODEL_PATH)
+        print("ML model loaded")
     else:
-        print("⚠️  No ML model found — using Risk Score rules only")
-        print("   Run: python ml/train_model.py to train the model")
+        ev = RiskEvent(RiskCode.MLX_003_MODEL_UNAVAILABLE, "system")
+        print(ev.to_log_line())
 
-# ─────────────────────────────────────────────
-# LIFESPAN
-# ─────────────────────────────────────────────
+# ── Lifespan ──────────────────────────────────────────────────────────────────
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    # Startup
     load_model()
     RISK_SCORE_METRIC.labels(identifier="system_startup").set(0)
+    FALSE_POSITIVES.labels(identifier="system_startup").inc(0)
+    # Observe 0 so ml_prediction_seconds_sum/count series exist from startup
+    ML_PREDICTION_TIME.observe(0)
     LOGIN_FAILURES.labels(method="password", reason="none").inc(0)
+    # Pre-initialize risk_code counter with known codes so series exist at startup
+    for code in ["RBT-MLX-001", "RBT-AUT-001", "RBT-BHV-001",
+                 "RBT-RSK-001", "RBT-FPX-001", "RBT-SYS-001"]:
+        RISK_CODE_EVENTS.labels(risk_code=code, severity="INFO").inc(0)
     yield
-    # Shutdown
     r.close()
 
 app = FastAPI(lifespan=lifespan)
 
-# ─────────────────────────────────────────────
-# PROMETHEUS METRICS
-# ─────────────────────────────────────────────
-REQUESTS          = Counter("http_requests_total",         "Total requests",           ["method", "endpoint"])
-BLOCKED           = Counter("blocked_requests_total",      "Blocked requests",         ["reason", "identifier"])
-FALSE_POSITIVES   = Counter("false_positive_blocks_total", "False positive detections",["identifier"])
-RISK_SCORE_METRIC = Gauge  ("current_risk_score",          "Risk score per user",      ["identifier"])
-LOGIN_FAILURES    = Counter("login_failures_total",        "Failed login attempts",    ["method", "reason"])
-BOT_PROBABILITY   = Gauge  ("bot_ml_probability",          "ML bot probability 0-1",   ["identifier"])
-ML_BLOCKED        = Counter("ml_blocked_total",            "Requests blocked by ML",   ["identifier"])
+# ── Prometheus metrics ────────────────────────────────────────────────────────
+REQUESTS          = Counter("http_requests_total",          "Total requests",              ["method", "endpoint"])
+BLOCKED           = Counter("blocked_requests_total",       "Blocked requests",            ["reason", "identifier"])
+FALSE_POSITIVES   = Counter("false_positive_blocks_total",  "False positive detections",   ["identifier"])
+RISK_SCORE_METRIC = Gauge  ("current_risk_score",           "Risk score per user",         ["identifier"])
+LOGIN_FAILURES    = Counter("login_failures_total",         "Failed login attempts",       ["method", "reason"])
+BOT_PROBABILITY   = Gauge  ("bot_ml_probability",           "ML bot probability 0-1",      ["identifier"])
+ML_BLOCKED        = Counter("ml_blocked_total",             "Requests blocked by ML",      ["identifier"])
 
-# ─────────────────────────────────────────────
-# SECURITY CONFIG
-# ─────────────────────────────────────────────
-WINDOW    = 100     # Rate limit window in seconds
-LIMIT     = 10000   # Max requests in window
-THRESHOLD = 30      # Risk score threshold for blocking
+ML_PREDICTION_TIME = Summary("ml_prediction_seconds",
+                             "Time spent running model.predict() per request")
 
-# ─────────────────────────────────────────────
-# UTILITY FUNCTIONS
-# ─────────────────────────────────────────────
+# NEW: counter that tracks every risk code emission
+RISK_CODE_EVENTS  = Counter("rbt_risk_events_total",
+                             "Security events by risk code",
+                             ["risk_code", "severity"])
+
+# ── Security config ───────────────────────────────────────────────────────────
+THRESHOLD = 30
+WINDOW    = 100
+
+# ── Core functions ────────────────────────────────────────────────────────────
 def get_fingerprint(request: Request) -> str:
-    """Generate a unique fingerprint from request headers."""
-    ua       = request.headers.get("User-Agent", "unknown")
-    lang     = request.headers.get("Accept-Language", "unknown")
-    encoding = request.headers.get("Accept-Encoding", "unknown")
-    return hashlib.md5(f"{ua}|{lang}|{encoding}".encode()).hexdigest()
-
+    ua   = request.headers.get("User-Agent", "")
+    lang = request.headers.get("Accept-Language", "")
+    enc  = request.headers.get("Accept-Encoding", "")
+    return hashlib.md5(f"{ua}|{lang}|{enc}".encode()).hexdigest()
 
 def get_identifier(request: Request) -> str:
-    """Return fingerprint:ip string."""
-    client_id = get_fingerprint(request)
-    ip = request.headers.get("X-Forwarded-For", request.client.host)
-    return f"{client_id}:{ip}"
+    return f"{get_fingerprint(request)}:{request.client.host}"
 
+def emit(event: RiskEvent) -> None:
+    """Emit a risk event to logs and Prometheus."""
+    print(event.to_log_line())
+    RISK_CODE_EVENTS.labels(
+        risk_code=event.code,
+        severity=event.severity.value,
+    ).inc()
+
+def block_response(event: RiskEvent, status: int = 403) -> Response:
+    """Build a blocked response with the risk code in the body and headers."""
+    emit(event)
+    return Response(
+        content=event.to_response_body(),
+        status_code=status,
+        headers={
+            "X-RBT-Risk-Code":     event.code,
+            "X-RBT-Severity":      event.severity.value,
+            "X-RBT-Block-Reason":  event.risk_code.title,
+        },
+    )
 
 def update_risk_score(identifier: str, points: float) -> float:
-    """Add points to the risk score stored in Redis."""
-    key = f"risk:{identifier}"
+    key     = f"risk:{identifier}"
     current = float(r.get(key) or 0)
-    new_score = current + points
-    r.set(key, new_score, ex=10000)
-    RISK_SCORE_METRIC.labels(identifier=identifier).set(new_score)
-    return new_score
-
+    new     = current + points
+    r.set(key, new, ex=10000)
+    RISK_SCORE_METRIC.labels(identifier=identifier).set(new)
+    return new
 
 def extract_features(request: Request, identifier: str) -> np.ndarray:
+    ua        = request.headers.get("User-Agent", "").lower()
+    has_lang  = int("accept-language" in request.headers)
+    has_legit = int(request.headers.get("X-Legitimate-User") == "true")
+    rate_key  = f"rate:{identifier}"
+    rate      = int(r.zcard(rate_key))
+    score     = float(r.get(f"risk:{identifier}") or 0)
+    fails     = float(r.get(f"fails:{identifier}") or 0)
+    is_bot_ua = int(any(b in ua for b in ["headless","selenium","puppeteer","playwright"]))
+    return np.array([[is_bot_ua, has_lang, rate, score, fails, has_legit]])
+
+def analyze_behavioral_ai(request: Request) -> tuple[float, list[RiskEvent]]:
     """
-    Extract numeric features from the request for the ML model.
-    Returns a (1, 6) numpy array.
-
-    Features:
-        0 - is_headless_ua       : 1 if UA contains bot keywords
-        1 - has_accept_language  : 1 if header present
-        2 - requests_per_minute  : count in rate window
-        3 - current_risk_score   : accumulated score in Redis
-        4 - failed_logins        : failed logins counter in Redis
-        5 - has_legitimate_header: 1 if X-Legitimate-User: true
+    Returns (score_points, list_of_risk_events).
+    Caller decides whether to emit events.
     """
-    ua = request.headers.get("User-Agent", "").lower()
-    bot_keywords = ["headless", "selenium", "puppeteer", "playwright", "python-requests"]
+    ua       = request.headers.get("User-Agent", "").lower()
+    has_lang = "accept-language" in request.headers
+    events   = []
+    points   = 0.0
 
-    is_headless     = int(any(kw in ua for kw in bot_keywords))
-    has_lang        = int("accept-language" in request.headers)
-    rate_key        = f"rate:{identifier}"
-    req_count       = int(r.zcard(rate_key) or 0)
-    risk_score      = float(r.get(f"risk:{identifier}") or 0)
-    failed_logins   = int(r.get(f"fails:{identifier}") or 0)
-    has_legit       = int(request.headers.get("X-Legitimate-User") == "true")
+    is_headless = any(b in ua for b in ["headless","selenium","puppeteer","playwright"])
 
-    return np.array([[is_headless, has_lang, req_count,
-                      risk_score, failed_logins, has_legit]])
+    if is_headless and not has_lang:
+        points  = 20.0
+        # BHV-003 covers both signals together
+    elif is_headless:
+        points  = 15.0
+    elif not has_lang:
+        points  = 5.0
 
+    return points, events  # caller builds specific events with identifier
 
-def analyze_behavioral_ai(request: Request) -> float:
-    """Rule-based behavioral scoring (fallback when no ML model)."""
-    score = 0.0
-    ua = request.headers.get("User-Agent", "").lower()
-    if any(b in ua for b in ["headless", "selenium", "puppeteer", "playwright"]):
-        score += 15
-    if "accept-language" not in request.headers:
-        score += 5
-    return score
-
-
-# ─────────────────────────────────────────────
-# MIDDLEWARE
-# ─────────────────────────────────────────────
+# ── Middleware ────────────────────────────────────────────────────────────────
 @app.middleware("http")
 async def security_middleware(request: Request, call_next):
 
-    # Allow health checks and metrics without inspection
+    # Excluded from inspection: health, metrics, docs, status
     if request.url.path in ["/", "/metrics", "/status", "/openapi.json", "/docs", "/redoc"]:
         return await call_next(request)
 
@@ -144,98 +173,136 @@ async def security_middleware(request: Request, call_next):
 
     identifier = get_identifier(request)
 
-    # ── Rate limiting ──────────────────────────────────────────
+    # ── Rate window tracking ───────────────────────────────────
     rate_key = f"rate:{identifier}"
-    now = int(time.time())
-    r.zadd(rate_key, {now: now})
-    r.zremrangebyscore(rate_key, 0, now - WINDOW)
-    r.expire(rate_key, WINDOW + 10)
+    now      = int(time.time())
+    try:
+        r.zadd(rate_key, {now: now})
+        r.zremrangebyscore(rate_key, 0, now - WINDOW)
+        r.expire(rate_key, WINDOW + 10)
+    except redis.exceptions.ConnectionError as e:
+        ev = event_redis_error(identifier, str(e))
+        emit(ev)
+        return await call_next(request)  # fail-open
 
-    # ── ML-based detection (if model available) ───────────────
+    # ── ML detection ───────────────────────────────────────────
     if bot_model is not None:
-        features = extract_features(request, identifier)
-        prediction  = int(bot_model.predict(features)[0])
-        probability = float(bot_model.predict_proba(features)[0][1])
+        try:
+            features = extract_features(request, identifier)
+            with ML_PREDICTION_TIME.time():
+                prediction  = int(bot_model.predict(features)[0])
+                probability = float(bot_model.predict_proba(features)[0][1])
+            BOT_PROBABILITY.labels(identifier=identifier).set(probability)
 
-        BOT_PROBABILITY.labels(identifier=identifier).set(probability)
+            if prediction == 1:
+                # Check bypass before blocking
+                if request.headers.get("X-Legitimate-User") == "true":
+                    final_score = float(r.get(f"risk:{identifier}") or 0)
+                    ev = event_false_positive(identifier, final_score)
+                    emit(ev)
+                    FALSE_POSITIVES.labels(identifier=identifier).inc()
+                    return await call_next(request)
 
-        if prediction == 1:
-            # Check bypass header BEFORE blocking — same as rule-based branch
-            if request.headers.get("X-Legitimate-User") == "true":
-                FALSE_POSITIVES.labels(identifier=identifier).inc()
-                return await call_next(request)
-            ML_BLOCKED.labels(identifier=identifier).inc()
-            BLOCKED.labels(reason="ml_bot_detected", identifier=identifier).inc()
-            return Response(
-                content=f"Access Denied: ml_bot_detected (p={probability:.2f})",
-                status_code=403
-            )
+                ev = event_ml_blocked(identifier, probability)
+                ML_BLOCKED.labels(identifier=identifier).inc()
+                BLOCKED.labels(
+                    reason=f"{ev.code}:ml_bot_detected",
+                    identifier=identifier,
+                ).inc()
+                return block_response(ev)
 
-    # ── Rule-based scoring (always active as second layer) ─────
-    ai_risk = analyze_behavioral_ai(request)
-    if ai_risk > 0:
-        update_risk_score(identifier, ai_risk)
+        except Exception as e:
+            ev = RiskEvent(RiskCode.SYS_002_ML_PREDICTION_ERROR, identifier,
+                           details={"error": str(e)[:80]})
+            emit(ev)
+
+    # ── Rule-based scoring ─────────────────────────────────────
+    ua       = request.headers.get("User-Agent", "").lower()
+    has_lang = "accept-language" in request.headers
+    is_headless = any(b in ua for b in ["headless","selenium","puppeteer","playwright"])
+
+    if is_headless or not has_lang:
+        ai_points = 20.0 if (is_headless and not has_lang) else (15.0 if is_headless else 5.0)
+        bhv_event = event_headless_ua(identifier, ua, has_lang) if is_headless \
+                    else event_missing_lang(identifier)
+        emit(bhv_event)
+        update_risk_score(identifier, ai_points)
 
     final_score = float(r.get(f"risk:{identifier}") or 0)
 
     if final_score > THRESHOLD:
         if request.headers.get("X-Legitimate-User") == "true":
+            ev = event_false_positive(identifier, final_score)
+            emit(ev)
             FALSE_POSITIVES.labels(identifier=identifier).inc()
             return await call_next(request)
 
-        BLOCKED.labels(reason="risk_score_exceeded", identifier=identifier).inc()
-        return Response(
-            content=f"Access Denied: risk_score_exceeded (score={final_score})",
-            status_code=403
-        )
+        ev = event_score_exceeded(identifier, final_score)
+        BLOCKED.labels(
+            reason=f"{ev.code}:risk_score_exceeded",
+            identifier=identifier,
+        ).inc()
+        return block_response(ev)
 
     return await call_next(request)
 
 
-# ─────────────────────────────────────────────
-# ROUTES
-# ─────────────────────────────────────────────
+# ── Routes ────────────────────────────────────────────────────────────────────
 @app.get("/")
 def root():
     return {"status": "RBT Security Layer Active", "ml_model_loaded": bot_model is not None}
 
+@app.get("/status")
+def status():
+    return {
+        "status":          "running",
+        "ml_model_loaded": bot_model is not None,
+        "model_path":      str(MODEL_PATH),
+        "threshold":       THRESHOLD,
+        "risk_codes":      len(__import__("risk_codes").CATALOG),
+    }
 
 @app.get("/api/data")
 def protected_data():
     return {"data": "secure_content"}
 
-
-@app.post("/login")
 @app.get("/login")
-async def login(request: Request, username: str = None, password: str = None):
-    identifier = get_identifier(request)
-
+def login(username: str = "", password: str = ""):
+    identifier = "login_check"
     if username == "admin" and password == "secret123":
-        # Reset fail counter on successful login
-        r.delete(f"fails:{identifier}")
         return {"message": "Welcome", "status": "success"}
 
-    # Track failed login in Redis for ML feature
-    r.incr(f"fails:{identifier}")
-    r.expire(f"fails:{identifier}", 600)   # 10 min TTL
-
-    update_risk_score(identifier, 10)
+    fails_key = f"fails:{identifier}"
+    fails     = int(r.incr(fails_key))
+    r.expire(fails_key, 600)
     LOGIN_FAILURES.labels(method="password", reason="invalid_credentials").inc()
+
+    ev = event_login_failure(identifier, fails)
+    emit(ev)
+    if ev.risk_code.points > 0:
+        update_risk_score(identifier, ev.risk_code.points)
+
     return Response(content="Invalid credentials", status_code=401)
-
-
-@app.get("/status")
-def status():
-    """Returns system status including ML model info."""
-    return {
-        "status": "running",
-        "ml_model_loaded": bot_model is not None,
-        "model_path": str(MODEL_PATH),
-        "threshold": THRESHOLD,
-    }
-
 
 @app.get("/metrics")
 def metrics():
-    """Prometheus scraping endpoint."""
-    return Response(generate_latest(), media_type="text/plain")
+    return Response(content=generate_latest(), media_type="text/plain")
+
+@app.get("/risk-codes")
+def risk_codes_catalog():
+    """List all defined risk codes — useful for documentation and dashboards."""
+    from risk_codes import CATALOG
+    return {
+        "total": len(CATALOG),
+        "codes": [
+            {
+                "code":        c.code,
+                "category":    c.category.value,
+                "severity":    c.severity.value,
+                "title":       c.title,
+                "cvss":        c.cvss,
+                "points":      c.points,
+            }
+            for c in sorted(CATALOG.values(), key=lambda x: x.code)
+        ],
+    }

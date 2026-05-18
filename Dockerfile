@@ -8,6 +8,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy project files
 COPY main.py .
+COPY risk_codes.py .
 COPY ml/ ml/
 
 # Train ML model at build time so it's ready on startup
